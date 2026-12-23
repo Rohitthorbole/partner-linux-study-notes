@@ -1,0 +1,105 @@
+Linux Boot Architecture & Recovery
+==================================
+Concept-first technical study | From firmware reset to production incident recovery
+Scope: Linux x86-64, GRUB 2, dracut-based Oracle Linux/RHEL, systemd, AWS EC2, OCI and on-prem/VMware. This is a learning paper and incident model, not a claim that the historical OCI incident has a confirmed root cause.
+
+Abstract
+========
+Linux boot is a chain of independently configured components. A system may fail before GRUB, inside GRUB, after kernel handoff while initramfs discovers root storage, or later when systemd resolves mounts and services. Recovery becomes systematic when the operator identifies the active stage before modifying anything. This paper explains the historical motivation, mechanisms, boundaries, and practical implications of each stage, using an OCI emergency-mode/GRUB-console incident and an AWS offline-volume repair workflow as recurring case studies.
+
+1. The need: why bootstrapping exists
+=====================================
+A powered-on CPU cannot immediately interpret an installed Linux filesystem. Platform firmware initializes enough hardware to select a boot path; a bootloader locates and starts a kernel; the kernel starts early userspace; early userspace discovers the real root filesystem; the installed userspace activates services. Each stage exists because the next stage depends on capabilities not yet available.
+
+2. Firmware: BIOS, UEFI and boot selection
+==========================================
+BIOS and UEFI are alternative firmware architectures, usually implemented in nonvolatile motherboard storage. They are independent of the OS disk. Startup checks and hardware initialization precede boot selection. Administrators can normally change device/entry priority, but not arbitrarily reorder the hardware initialization dependencies.
+Legacy BIOS | UEFI
+Executes initial disk boot code (traditional MBR boot path) | Loads an EFI application from a firmware-accessible EFI System Partition
+MBR partitioning common; GPT possible with BIOS Boot Partition | GPT common; firmware boot entries commonly stored as NVRAM variables
+GRUB boot.img then embedded core.img | Often shimx64.efi then grubx64.efi; Secure Boot may affect chain
+
+A firmware boot entry selects a boot application, not necessarily the final OS. A GRUB menu may load a kernel from another disk. GPT identifiers visible in GRUB do not establish whether firmware was BIOS or UEFI.
+
+3. Partition tables and the small first-stage problem
+=====================================================
+The conventional 512-byte MBR contains bootstrap space, partition entries and a signature. Its tiny boot-code area cannot hold full GRUB functionality. GRUB 2 therefore uses a bootstrap image and core image. With BIOS+MBR, core.img can occupy an embedding area; with BIOS+GPT, a dedicated BIOS Boot Partition commonly holds it. UEFI instead reads EFI executables from the ESP, typically mounted at /boot/efi in Linux. A BIOS Boot Partition is not the ESP.
+
+4. GRUB: modules, menus, command line and rescue
+================================================
+GRUB loads kernel and initramfs and passes a kernel command line. Its modular architecture supplies filesystem and partition readers, normal-mode support and loaders. A GRUB menu means configured entries are available; grub> is a capable GRUB command interpreter; grub rescue> is a restricted interpreter, commonly associated with failure to load normal.mod. None is a Linux shell.
+Interface | Meaning | First observation
+GRUB menu | Normal mode / entries available | Inspect entry; e edits current boot parameters
+grub> | GRUB running; menu may be bypassed or unavailable | set; ls; inspect root and prefix
+grub rescue> | Reduced GRUB command set | ls; set; locate module directory
+dracut shell | Kernel started; early userspace active | cat /proc/cmdline; storage and initramfs logs
+systemd emergency | Installed userspace or initrd systemd recovery; identify context | systemctl --failed; journalctl -xb; mount state
+
+GRUB root is the default filesystem for relative GRUB file lookup. GRUB prefix points to GRUB modules/configuration. Setting root does not automatically change prefix. Linux root= on the kernel command line identifies the intended real root filesystem, which can be on a different partition.
+grub> ls
+grub> set
+grub> ls (hd0,gpt2)/
+grub> set root=(hd0,gpt2)
+grub> set prefix=(hd0,gpt2)/grub2
+grub> insmod normal
+grub> normal
+This is a conditional illustrative recovery sequence: verify where grub2/normal.mod and grub.cfg actually reside. If the menu cannot be restored, manual linux/initrd/boot is a fallback after confirming exact kernel, initramfs, root= and other original parameters. Temporary prompt changes do not fix persistent configuration.
+
+5. Device identity: GRUB numbering, Linux nodes and UUIDs
+=========================================================
+(hd0,gpt2) means GPT partition 2 on GRUB disk 0; /dev/sda2 or /dev/nvme0n1p2 is a Linux device node. Disk enumeration can differ across firmware, GRUB, Linux and recovery VMs. GPT partition numbers ordinarily do not reshuffle merely because of reboot; disk enumeration may. Filesystem UUID and PARTUUID are distinct stable identifiers, but cloning can duplicate identifiers. Always verify with lsblk -f, blkid and findmnt.
+
+6. Kernel, initramfs, dracut and switch_root
+============================================
+The kernel executes after GRUB handoff. An initramfs provides early tools, drivers, udev and sometimes LVM/cryptsetup needed to access the real root filesystem. Dracut can mount it under /sysroot, then switch_root transitions the boot process to the installed root. An incorrect root= or missing LVM support may fail before installed systemd processes ordinary mounts.
+rd.break is a dracut early-boot parameter, not a GRUB command. On supported systems, a break near switch_root may show switch_root:/#. In that context / is the initramfs root and /sysroot is the installed OS, if mounted. chroot /sysroot changes a process filesystem view but not the running kernel; uname -r still reports the running kernel, important during AWS offline-volume repairs.
+
+7. systemd, fstab and the dependency graph
+==========================================
+After the real root becomes active, systemd brings up targets, mounts and services. systemd-fstab-generator translates /etc/fstab into mount/swap units early in startup and at daemon reload. /data becomes data.mount. Required local mounts normally participate in local-fs.target dependencies. nofail makes a mount nonessential for that boot target, not for an application that requires its data.
+UUID=<verified-uuid> /data xfs defaults,nofail 0 0
+[Unit]
+RequiresMountsFor=/data
+After= establishes ordering only; Requires= establishes a requirement. Requires= plus After= protects startup when the required mount job fails. RequiresMountsFor= derives mount dependencies for a path. For critical services also verify the actual expected filesystem and account for a volume disappearing after startup.
+
+8. The hidden-under-mount failure
+=================================
+When /data is not mounted, /data may remain an ordinary directory on /. A service without safeguards can write there if permissions allow, filling the root filesystem. Later mounting the real /data hides the underlying files rather than moving or deleting them. Monitoring must check mount identity, application success and root capacity, not merely whether the host is up.
+
+9. Case study: OCI emergency mode followed by grub>
+===================================================
+Observed by Rohit: Oracle Linux instance entered emergency mode with root account locked. After restart and console key interaction, GRUB command line appeared. He inspected (hd0,gpt1) and (hd0,gpt2), found kernel/initramfs on gpt2, adjusted GRUB root and manually used linux, initrd and boot, reaching an early Linux environment.
+Interpretation: the original emergency mode indicates a later-stage problem; the subsequent grub> is a separate bootloader interface. Missing/incorrect fstab data-volume entry could explain a later systemd failure but cannot itself tell GRUB where the kernel resides. Finding files on gpt2 does not prove partition renumbering or corrupt GRUB. Required evidence: actual grub variables, config paths, kernel command line, journal from failed boot, block/UUID map, console capture and firmware mode.
+
+10. Recovery method selection by stage
+======================================
+Observed failure | Primary layer | Recovery strategy
+No bootable device | Firmware/ESP/boot sector | Verify boot entries, disk presence, boot mode; rescue media
+grub> or grub rescue> | GRUB modules/config | Inspect devices, root/prefix, load config; repair persistently after boot
+Kernel panic / root not found | Kernel/initramfs/storage | Try known-good kernel, inspect root=, LVM, modules, dracut logs
+Emergency after mount failure | systemd/fstab | Inspect failed units and UUIDs; correct mount safely
+Root locked in emergency | Authentication/recovery | Authorized dracut break or rescue media; inspect installed root
+SSH absent but console works | Network/services | Confirm OS boot, IP, routes, sshd, firewall before volume detach
+
+
+11. Cloud and on-prem operational differences
+=============================================
+On-prem and VMware: use BMC/VM console, firmware/GRUB and trusted rescue ISO; record firmware mode and boot order. AWS: EC2 serial console where supported, EC2Rescue, or stop an EBS-backed instance, snapshot and attach its root volume to a same-AZ recovery instance; device names may differ. OCI: instance console and boot-volume backup/attachment to a helper instance are supported recovery routes. Encryption, LVM, Secure Boot, permissions and instance/volume constraints change procedures.
+
+12. Safe learning experiments and future research
+=================================================
+- VM lab 1: inspect lsblk -f, findmnt, efibootmgr (UEFI), grubby --info=ALL, /proc/cmdline and systemd mounts.
+- VM lab 2: create an optional loopback filesystem and observe fstab generator behavior with and without nofail; do not modify root mounts.
+- VM lab 3: deliberately break a disposable VM noncritical mount, recover via GRUB edit and rd.break, and compare systemd logs.
+- VM lab 4: enter grub> from menu, inspect root/prefix, return using normal; then practice manual kernel boot on a snapshot.
+- Future depth: LUKS, LVM, RAID, XFS repair, SELinux relabel, Secure Boot, kernel updates and persistent GRUB repair by distro.
+
+Selected technical references
+=============================
+Oracle Linux 9: Managing Kernels and System Boot | https://docs.oracle.com/en/operating-systems/oracle-linux/9/boot/OL9-BOOT.pdf
+Oracle Linux 9 GRUB 2 | https://docs.oracle.com/en/operating-systems/oracle-linux/9/boot/boot-AbouttheGRUB2Bootloader.html
+GNU GRUB manual | https://www.gnu.org/software/grub/manual/grub/grub.html
+systemd-fstab-generator | https://www.freedesktop.org/software/systemd/man/systemd-fstab-generator.html
+systemd.mount | https://www.freedesktop.org/software/systemd/man/systemd.mount.html
+AWS EC2Rescue for Linux | https://repost.aws/knowledge-center/ec2-instance-boot-issues
+OCI Linux boot-volume recovery | https://docs.oracle.com/en-us/iaas/Content/Block/Tasks/recoveringlinuxbootvolume.htm

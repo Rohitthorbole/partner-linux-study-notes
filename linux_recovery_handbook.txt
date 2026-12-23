@@ -1,0 +1,143 @@
+Linux Boot Recovery | Field Handbook
+====================================
+Fast triage • command reference • recovery paths • verify before changing
+Use on systems you administer. Commands with placeholders are templates, not paste-and-run fixes. Identify firmware mode, distribution, partition layout, encryption, and recovery media first. Snapshot/backup before writing to disks. Never run filesystem repair on a mounted writable filesystem.
+
+0 | Five-minute incident triage
+===============================
+- Capture console screenshot, exact prompt, last successful boot, recent kernel/fstab/storage change and outage impact.
+- Ask: firmware? GRUB menu? grub>? grub rescue>? dracut shell? installed-system emergency? login but no SSH?
+- Preserve rollback: VM snapshot, EBS snapshot, OCI boot-volume backup or disk image as appropriate.
+- Check whether data volumes host databases; prevent services writing to unmounted directories.
+- Prefer reversible inspection, then one targeted change, then cold reboot and service validation.
+
+1 | Prompt-to-action lookup
+===========================
+Screen / symptom | First commands or next move
+Firmware: no boot device | Check disk visible, firmware boot order, UEFI entry/ESP; rescue ISO if needed
+GRUB menu | e = temporary edit; c = GRUB CLI; select known-good kernel
+grub> | set ; ls ; ls (hd0,gptX)/ ; locate grub2/, vmlinuz, initramfs
+grub rescue> | ls ; set ; inspect prefix; if correct modules exist, insmod normal ; normal
+dracut/initramfs shell | cat /proc/cmdline ; blkid ; ls /dev/mapper ; inspect /run/initramfs/rdsosreport.txt
+systemd emergency | systemctl --failed ; journalctl -xb -p err ; findmnt ; cat /etc/fstab
+Booted but no SSH | ip a ; ip route ; systemctl status sshd ; journalctl -u sshd -b
+
+
+2 | Safe observation commands (Linux shell only)
+================================================
+cat /proc/cmdline
+lsblk -o NAME,TYPE,SIZE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS
+blkid
+findmnt -R /
+findmnt /data
+mountpoint /data
+cat /etc/fstab
+systemctl --failed
+journalctl -xb -p err --no-pager
+systemctl status local-fs.target
+systemctl list-units --type=mount --all
+systemctl cat data.mount
+ls /sys/firmware/efi && efibootmgr -v   # UEFI only
+
+3 | GRUB console recovery
+=========================
+At grub> (NOT bash), inspect first. Paths differ depending on whether /boot is separate. On a /boot partition, kernel may be /vmlinuz-*; on a root partition it may be /boot/vmlinuz-*. Do not assume gpt2 is correct.
+grub> set
+grub> ls
+grub> ls (hd0,gpt2)/
+grub> ls (hd0,gpt2)/grub2/
+grub> set root=(hd0,gpt2)
+grub> set prefix=(hd0,gpt2)/grub2
+grub> insmod normal
+grub> normal
+If normal fails but exact paths and boot arguments are known, manually boot from grub> only (example placeholders):
+grub> set root=(hd0,gpt2)
+grub> linux /vmlinuz-<exact-version> root=UUID=<actual-root-fs-uuid> ro <required-original-args>
+grub> initrd /initramfs-<same-version>.img
+grub> boot
+Some builds use linuxefi/initrdefi or Secure Boot restrictions; check help and distro guidance. Preserve root=, rd.lvm.lv=, crypt, console and other essential original arguments. If manual boot works, inspect and repair persistent configuration; reboot to prove it persists.
+
+4 | Broken fstab / locked root: dracut path (RHEL / Oracle Linux)
+=================================================================
+If GRUB menu works, edit selected entry with e, append rd.break to linux line, then Ctrl+X. At switch_root shell, verify /sysroot before editing. An authorized administrator can use this route if emergency login is blocked. This is not Ubuntu-generic.
+mount | grep sysroot
+ls /sysroot/etc/fstab
+blkid
+mount -o remount,rw /sysroot
+cp -a /sysroot/etc/fstab /sysroot/etc/fstab.pre-recovery
+vi /sysroot/etc/fstab   # correct only verified bad entry
+sync
+If /sysroot is absent, STOP: root discovery failed earlier; inspect LVM, root= and dracut logs instead. After edit, leave recovery shell and reboot/continue according to the current dracut prompt. Validate with findmnt -a, systemctl --failed and journalctl -b. Do not auto-start applications without their required storage.
+
+5 | Root filesystem missing in initramfs
+========================================
+cat /proc/cmdline
+blkid
+lsblk -f   # if included in initramfs
+lvm pvscan ; lvm vgscan ; lvm lvscan   # if LVM tools present
+ls /dev/mapper
+cat /run/initramfs/rdsosreport.txt   # if available
+Check incorrect root= UUID, absent volume, inactive VG/LV, missing storage driver, LUKS unlock, RAID or multipath. Try previous known-good kernel first. Rebuild initramfs only after mounting the correct installed root, identifying the installed kernel version and securing backup. Do not use uname -r in helper-instance chroot to guess the affected kernel.
+
+6 | Kernel / initramfs / bootloader permanent repair
+====================================================
+uname -r
+ls -lh /boot/vmlinuz-* /boot/initramfs-*  # RHEL/OL example
+ls /lib/modules
+grubby --info=ALL      # Oracle Linux/RHEL when available
+cat /boot/grub2/grub.cfg | head -n 40
+For Oracle Linux 9, /boot/grub2/grub.cfg is the main configuration and UEFI ESP config may be a redirect stub. Prefer vendor grubby guidance for persistent kernel arguments. Do not blindly regenerate /boot/efi/EFI/redhat/grub.cfg or use grub2-install on UEFI Secure Boot. BIOS/UEFI repair procedures differ; follow distro-specific instructions after confirming boot mode.
+
+7 | Offline recovery: AWS EC2 / OCI / VMware
+============================================
+- AWS: confirm EBS root volume and AZ; stop affected instance; snapshot; note original device mapping; attach to same-AZ helper as secondary; lsblk/blkid; mount the verified root; edit; unmount cleanly; restore original attachment; start and validate. EC2Rescue is an alternative.
+- OCI: use serial console for evidence; boot-volume backup; stop instance before detaching boot volume; attach to helper as data volume when permitted; inspect/repair; reattach or restore per OCI procedure.
+- On-prem/VMware: use iDRAC/iLO/VM console and trusted rescue ISO; snapshot if appropriate; confirm boot mode, disk controller and multipath before repair.
+- For LVM root: activate correct VG/LV; for encrypted root: use authorized keys and supported unlock procedure; for XFS UUID collisions on cloned volumes, follow filesystem-specific vendor procedure.
+lsblk -f
+blkid
+mkdir -p /mnt/recovery
+mount -o ro /dev/<verified-root-device> /mnt/recovery
+cat /mnt/recovery/etc/fstab
+ls /mnt/recovery/boot
+# Remount read-write only after backup and verification
+
+8 | Mounts, services and hidden writes
+======================================
+findmnt -no SOURCE,FSTYPE,UUID /data
+mountpoint /data
+df -h / /data
+systemctl show database.service -p Requires -p After
+systemctl cat database.service
+nofail prevents an optional mount from blocking normal boot; it does NOT prevent application writes into an underlying directory on /. After= is ordering only; Requires= plus After= creates startup requirement and ordering; RequiresMountsFor=/data derives path mounts. Verify the expected UUID and prevent dependent services from starting if storage is missing.
+
+9 | Failure-specific quick decision table
+=========================================
+Fault | Best first move | Do NOT assume
+Bad non-root fstab UUID | Compare blkid vs fstab; isolate failed mount; edit in rescue | Kernel or GRUB is broken
+GRUB prompt | Inspect root/prefix and files; load normal | GPT numbers changed
+Missing EFI boot entry | Inspect ESP and efibootmgr -v | EFI executable deleted
+Kernel panic after update | Try older kernel; inspect initramfs/modules | Reinstall OS
+XFS/ext4 corruption | Backup/image, unmount, use correct filesystem-specific diagnostics | fsck -y is safe on all filesystems
+Root full | df -h; df -i; locate large files and hidden mount writes | /data is mounted
+Locked root in emergency | Authorized early-boot rescue or helper volume | Changing GRUB root fixes fstab
+Boot success, app down | Check mounts and dependency units | nofail protects app data
+
+
+10 | Exit criteria before closing an incident
+=============================================
+- Boots after a full restart without manual GRUB intervention.
+- Correct root, /boot, ESP and application data mount identity verified.
+- systemctl --failed reviewed; journal errors assessed; expected services healthy.
+- Root capacity/inodes checked; no hidden writes to underlying mount directories.
+- Snapshots/temporary helper mounts cleaned up; rollback and root-cause notes recorded.
+
+Selected technical references
+=============================
+Oracle Linux 9: Managing Kernels and System Boot | https://docs.oracle.com/en/operating-systems/oracle-linux/9/boot/OL9-BOOT.pdf
+Oracle Linux 9 GRUB 2 | https://docs.oracle.com/en/operating-systems/oracle-linux/9/boot/boot-AbouttheGRUB2Bootloader.html
+GNU GRUB manual | https://www.gnu.org/software/grub/manual/grub/grub.html
+systemd-fstab-generator | https://www.freedesktop.org/software/systemd/man/systemd-fstab-generator.html
+systemd.mount | https://www.freedesktop.org/software/systemd/man/systemd.mount.html
+AWS EC2Rescue for Linux | https://repost.aws/knowledge-center/ec2-instance-boot-issues
+OCI Linux boot-volume recovery | https://docs.oracle.com/en-us/iaas/Content/Block/Tasks/recoveringlinuxbootvolume.htm
