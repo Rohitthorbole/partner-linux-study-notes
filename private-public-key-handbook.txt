@@ -1,0 +1,350 @@
+SSH PRIVATE KEY REUSE - PRACTICAL LINUX HANDBOOK
+
+CORE RULES
+----------
+1. A private key is a cryptographic credential; it is not permanently tied
+   to the Linux username that generated it.
+2. The local Linux user running ssh must be able to read the private key.
+3. The destination account must have the matching PUBLIC key in its
+   ~/.ssh/authorized_keys file.
+4. The destination username in the ssh command selects the account to log in as.
+5. Root login may additionally be restricted by sshd configuration or policy.
+6. Never copy private keys into chat, tickets, Git repositories, or shared
+   directories. Prefer separate keys per person/device and managed access.
+
+PLACEHOLDERS USED
+-----------------
+SOURCE_SERVER = server where you run the ssh command
+TARGET_SERVER = server you connect to
+LOCAL_USER    = user running ssh on SOURCE_SERVER (e.g. rohit)
+REMOTE_USER   = account on TARGET_SERVER (e.g. root, ubuntu)
+KEY_FILE      = local private key path
+
+SCENARIO 1 - CHECK THE CURRENT USER AND SSH FILES
+-------------------------------------------------
+# Who am I?
+whoami
+id
+
+# Check home directory
+echo "$HOME"
+pwd
+
+# Check SSH directory
+ls -ld ~/.ssh
+ls -la ~/.ssh
+
+# Check key file permissions
+ls -l ~/.ssh/
+
+SCENARIO 2 - GENERATE A KEY FOR YOUR OWN USER
+---------------------------------------------
+# Run as the intended local user (do not run as root unless required)
+ssh-keygen -t ed25519 -C "rohit@source-server"
+
+# Press Enter to accept the default path:
+# /home/rohit/.ssh/id_ed25519
+
+# Set safe permissions
+chmod 700 ~/.ssh
+chmod 600 ~/.ssh/id_ed25519
+chmod 644 ~/.ssh/id_ed25519.pub
+
+# Display the PUBLIC key (safe to install on authorized target accounts)
+cat ~/.ssh/id_ed25519.pub
+
+SCENARIO 3 - INSTALL YOUR PUBLIC KEY FOR A REMOTE USER
+------------------------------------------------------
+# Recommended method: ssh-copy-id
+ssh-copy-id -i ~/.ssh/id_ed25519.pub REMOTE_USER@TARGET_SERVER
+
+# Example
+ssh-copy-id -i ~/.ssh/id_ed25519.pub ubuntu@192.0.2.20
+
+# Connect
+ssh -i ~/.ssh/id_ed25519 ubuntu@192.0.2.20
+
+NOTE:
+ssh-copy-id installs the PUBLIC key on the destination. It does not copy
+your private key to the destination.
+
+SCENARIO 4 - USE AN AUTHORIZED PRIVATE KEY COPIED FROM ANOTHER LOCAL ACCOUNT
+----------------------------------------------------------------------------
+Example:
+- You are logged in locally as rohit.
+- An administrator has explicitly authorized you to use a particular key.
+- The key is made available to you through an approved secure process.
+
+# Create your SSH directory
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+
+# Put the authorized private key at this path using your approved transfer
+# process:
+# /home/rohit/.ssh/approved_key
+
+# Set ownership and permissions (run as rohit, or have an admin chown it)
+chown rohit:rohit /home/rohit/.ssh/approved_key
+chmod 600 /home/rohit/.ssh/approved_key
+
+# Connect as the account whose authorized_keys contains the matching public key
+ssh -i /home/rohit/.ssh/approved_key REMOTE_USER@TARGET_SERVER
+
+IMPORTANT:
+The key's original filename or the Linux account that generated it does not
+select the destination account. The destination username and authorized_keys
+entry determine the account that can authenticate.
+
+SCENARIO 5 - SAME PRIVATE KEY, DIFFERENT DESTINATION USERS
+----------------------------------------------------------
+This works only if the matching public key is authorized separately for
+each destination account, and server policy permits the login.
+
+# Connect as ubuntu
+ssh -i ~/.ssh/approved_key ubuntu@TARGET_SERVER
+
+# Connect as appuser
+ssh -i ~/.ssh/approved_key appuser@TARGET_SERVER
+
+# Connect as root (only if explicitly authorized and permitted by policy)
+ssh -i ~/.ssh/approved_key root@TARGET_SERVER
+
+Destination account locations:
+  /home/ubuntu/.ssh/authorized_keys
+  /home/appuser/.ssh/authorized_keys
+  /root/.ssh/authorized_keys
+
+The same public key would need to be installed in each intended account's
+authorized_keys file. Do not assume that authorization for one account
+grants access to another.
+
+SCENARIO 6 - ADMIN INSTALLS A PUBLIC KEY FOR A DESTINATION ACCOUNT
+------------------------------------------------------------------
+Run on TARGET_SERVER with appropriate administrative privileges.
+
+# Example: install a user's public key for appuser
+install -d -m 700 -o appuser -g appuser /home/appuser/.ssh
+touch /home/appuser/.ssh/authorized_keys
+chown appuser:appuser /home/appuser/.ssh/authorized_keys
+chmod 600 /home/appuser/.ssh/authorized_keys
+
+# Append the PUBLIC key on one line:
+echo 'ssh-ed25519 AAAA... example-key-comment' >> /home/appuser/.ssh/authorized_keys
+
+# Verify ownership and permissions
+ls -ld /home/appuser /home/appuser/.ssh
+ls -l /home/appuser/.ssh/authorized_keys
+
+For root, the corresponding path is usually /root/.ssh/authorized_keys.
+Use the correct ownership and restrictive permissions. Follow your
+organization's access process; do not enable root SSH access just to make
+a test work.
+
+SCENARIO 7 - TEST WHICH KEY SSH IS OFFERING
+-------------------------------------------
+# Verbose SSH output
+ssh -vvv -i ~/.ssh/approved_key REMOTE_USER@TARGET_SERVER
+
+Look for messages such as:
+  Offering public key
+  Server accepts key
+  Authentication succeeded
+
+# Test authentication without opening an interactive shell
+ssh -i ~/.ssh/approved_key -o BatchMode=yes REMOTE_USER@TARGET_SERVER 'whoami'
+
+SCENARIO 8 - COMMON PERMISSION FIXES
+------------------------------------
+On SOURCE_SERVER (where the private key is stored):
+
+chmod 700 ~/.ssh
+chmod 600 ~/.ssh/approved_key
+chmod 644 ~/.ssh/approved_key.pub
+
+On TARGET_SERVER (destination account's SSH files):
+
+chmod 700 ~/.ssh
+chmod 600 ~/.ssh/authorized_keys
+
+Ensure the destination account owns its SSH files:
+chown -R REMOTE_USER:REMOTE_USER /home/REMOTE_USER/.ssh
+
+For root's SSH directory, use root:root ownership:
+chown -R root:root /root/.ssh
+
+Do not blindly run recursive ownership commands on paths you have not
+verified. Confirm the actual account home directory first:
+getent passwd REMOTE_USER
+
+SCENARIO 9 - CHECK SSHD POLICY FOR ROOT LOGIN
+---------------------------------------------
+On TARGET_SERVER, an administrator can inspect the effective SSH daemon
+configuration:
+
+sshd -T | grep -i permitrootlogin
+sshd -T | grep -i pubkeyauthentication
+sshd -T | grep -i authorizedkeysfile
+
+Configuration may be controlled by included files or Match blocks.
+Inspect the relevant configuration and organization policy before changing it.
+
+Common PermitRootLogin values:
+  prohibit-password  - root may use public-key authentication, but not password
+  yes                - root login is permitted by this setting
+  no                 - root SSH login is disabled
+
+Do not change this setting without approval. If configuration is changed,
+validate before reloading:
+sshd -t
+systemctl reload sshd
+
+On some distributions the service may be named ssh instead of sshd:
+systemctl status ssh
+systemctl status sshd
+
+SCENARIO 10 - USE SSH AGENT INSTEAD OF REPEATED -i OPTIONS
+---------------------------------------------------------
+# Start an agent if one is not already running in your session
+eval "$(ssh-agent -s)"
+
+# Add your authorized key
+ssh-add ~/.ssh/approved_key
+
+# List loaded public-key fingerprints
+ssh-add -l
+
+# Connect (SSH can try keys loaded in the agent)
+ssh REMOTE_USER@TARGET_SERVER
+
+# Remove all keys from the agent when finished
+ssh-add -D
+
+# Stop the agent if you started it for this session
+ssh-agent -k
+
+Use an agent only in a trusted session. Do not load another person's
+credential without authorization.
+
+SCENARIO 11 - USE AN SSH CONFIG ALIAS
+------------------------------------
+Edit ~/.ssh/config:
+
+Host app-server
+    HostName 192.0.2.20
+    User ubuntu
+    IdentityFile ~/.ssh/approved_key
+    IdentitiesOnly yes
+
+Set permissions:
+chmod 600 ~/.ssh/config
+
+Connect:
+ssh app-server
+
+SCENARIO 12 - TROUBLESHOOT "PERMISSION DENIED (PUBLICKEY)"
+---------------------------------------------------------
+Run on SOURCE_SERVER:
+whoami
+ls -ld ~/.ssh
+ls -l ~/.ssh/approved_key
+ssh-keygen -lf ~/.ssh/approved_key
+ssh -vvv -i ~/.ssh/approved_key REMOTE_USER@TARGET_SERVER
+
+Check on TARGET_SERVER (with admin access):
+getent passwd REMOTE_USER
+ls -ld /home/REMOTE_USER
+ls -ld /home/REMOTE_USER/.ssh
+ls -l /home/REMOTE_USER/.ssh/authorized_keys
+sshd -T | grep -Ei 'pubkeyauthentication|authorizedkeysfile|permitrootlogin'
+
+Check server logs (location varies by distribution):
+# RHEL / CentOS / Rocky / AlmaLinux
+journalctl -u sshd -n 100 --no-pager
+tail -n 100 /var/log/secure
+
+# Ubuntu / Debian
+journalctl -u ssh -n 100 --no-pager
+tail -n 100 /var/log/auth.log
+
+Common causes:
+- Wrong destination username or hostname/IP.
+- Wrong private key selected.
+- Matching public key is absent from that account's authorized_keys.
+- Incorrect ownership or permissions on the destination home/.ssh files.
+- Root login or public-key authentication is disabled by policy.
+- SSH is using a different authorized_keys path.
+- Network, firewall, or sshd service issue.
+
+SCENARIO 13 - CONFIRM THE KEY PAIR MATCHES
+-----------------------------------------
+# Fingerprint of the public key
+ssh-keygen -lf ~/.ssh/approved_key.pub
+
+# Derive the public key from the private key and display its fingerprint
+ssh-keygen -y -f ~/.ssh/approved_key | ssh-keygen -lf -
+
+The fingerprints should match.
+
+SCENARIO 14 - REMOVE A KEY WHEN ACCESS MUST BE REVOKED
+-----------------------------------------------------
+On TARGET_SERVER, edit the intended account's authorized_keys file:
+
+vi ~/.ssh/authorized_keys
+
+Remove only the exact public-key line that must be revoked.
+Then verify the remaining entries and file permissions:
+
+chmod 600 ~/.ssh/authorized_keys
+
+If the private key may have been exposed, treat it as compromised:
+- Remove its public key from every authorized account/server where installed.
+- Replace it with a new key pair.
+- Review logs for unexpected use.
+- Follow your organization's incident and credential-rotation process.
+
+QUICK REFERENCE
+---------------
+Generate key:
+  ssh-keygen -t ed25519 -C "comment"
+
+Install public key:
+  ssh-copy-id -i ~/.ssh/id_ed25519.pub user@host
+
+Connect with a specific private key:
+  ssh -i ~/.ssh/key_file user@host
+
+Verbose troubleshooting:
+  ssh -vvv -i ~/.ssh/key_file user@host
+
+Check key fingerprint:
+  ssh-keygen -lf ~/.ssh/key_file.pub
+
+Set private key permissions:
+  chmod 600 ~/.ssh/key_file
+
+Set SSH directory permissions:
+  chmod 700 ~/.ssh
+
+Check current user:
+  whoami
+
+Check destination account:
+  getent passwd username
+
+FINAL TAKEAWAY
+--------------
+The local account running ssh and the remote account being accessed are
+independent.
+
+Example:
+  Local user:  rohit
+  Key file:    /home/rohit/.ssh/approved_key
+  Remote user: ubuntu
+  Command:     ssh -i /home/rohit/.ssh/approved_key ubuntu@TARGET_SERVER
+
+This succeeds only when the matching public key is authorized for ubuntu
+on TARGET_SERVER and the SSH server's policy allows that authentication.
+
+A private key being readable by rohit does not make rohit root. It only gives
+rohit the ability to prove possession of that key. The destination server
+decides which account, if any, that key is allowed to authenticate as.
